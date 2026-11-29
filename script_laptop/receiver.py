@@ -22,9 +22,11 @@ FRAME_SIZE = 244
 PAYLOAD_SIZE = 240
 START_SEQ = 0xFFFF
 
+# Folder tempat menyimpan gambar hasil susunan akhir
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "received_images"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# Penyimpanan sementara seluruh potongan paket dari transfer gambar yang sedang berjalan
 transfer_lock = threading.Lock()
 transfer = {
     "active": False,
@@ -38,6 +40,7 @@ transfer = {
     "preview_jpeg": b"",
 }
 
+# Tabel cepat untuk mengecek kerusakan tiap paket (CRC-8 Maxim)
 _CRC8_TABLE = [0] * 256
 for _i in range(256):
     _crc = _i
@@ -54,12 +57,14 @@ def crc8_maxim(data: bytes) -> int:
 
 
 def safe_filename(name: str) -> str:
+    """Membersihkan nama file kiriman agar aman disimpan ke disk."""
     name = Path(name).name
     name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
     return name[:80] or "received_image.bin"
 
 
 def build_partial_bytes() -> bytes:
+    """Menggabungkan potongan berurutan dari paket ke-0 untuk pratinjau langsung."""
     if not transfer["packets"]:
         return b""
     max_seq = max(transfer["packets"].keys())
@@ -70,12 +75,14 @@ def build_partial_bytes() -> bytes:
         else:
             break
     raw = b"".join(chunks)[:transfer["total_size"]]
+    # Penanda akhir JPEG sementara agar OpenCV bisa merender gambar yang masih setengah jadi
     if not raw.endswith(b"\xff\xd9"):
         raw += b"\xff\xd9"
     return raw
 
 
 def update_live_preview():
+    """Memperbarui gambar pratinjau di jendela OpenCV selama proses transfer."""
     packet_count = transfer["packet_count"]
     received_count = len(transfer["packets"])
     if packet_count <= 0 or received_count == 0:
@@ -106,7 +113,8 @@ def update_live_preview():
         (OUTPUT_DIR / transfer["filename"]).write_bytes(raw)
 
 
-def process_frame(frame: bytes, update_preview_now: bool = True):
+def process_frame(frame: bytes):
+    """Memeriksa keutuhan 1 paket 244 byte dan menyimpannya sesuai nomor urut."""
     global transfer
 
     sequence = int.from_bytes(frame[0:2], "little")
@@ -121,6 +129,7 @@ def process_frame(frame: bytes, update_preview_now: bool = True):
 
     payload = frame[3:3 + length]
 
+    # Paket 0xFFFF adalah paket pembuka yang membawa ukuran total dan nama file
     if sequence == START_SEQ:
         if length < 4:
             return 400, {"error": "Invalid START frame", "sequence": sequence}
@@ -166,6 +175,7 @@ def process_frame(frame: bytes, update_preview_now: bool = True):
         transfer["updated_at"] = time.monotonic()
         received_count = len(transfer["packets"])
 
+    # Jika seluruh paket sudah lengkap, gabungkan berurutan dan simpan gambar final ke disk
     if received_count == transfer["packet_count"]:
         with transfer_lock:
             image = b"".join(transfer["packets"][i] for i in range(transfer["packet_count"]))
@@ -179,10 +189,6 @@ def process_frame(frame: bytes, update_preview_now: bool = True):
             transfer["updated_at"] = time.monotonic()
         print(f"=== COMPLETE: {output_path} ({len(image)} B in {elapsed:.2f}s) ===")
         return 200, {"status": "complete", "sequence": sequence, "received": received_count, "total": transfer["packet_count"]}
-
-    if update_preview_now:
-        with transfer_lock:
-            update_live_preview()
 
     return 200, {"status": "ok", "sequence": sequence, "received": received_count, "total": transfer["packet_count"]}
 
@@ -202,6 +208,7 @@ def status():
 
 @app.route("/batch", methods=["POST"])
 def receive_batch():
+    """Menerima 1 gelombang paket dari Laptop 2, memvalidasi tiap paket, dan mengembalikan daftar yang gagal."""
     data = request.get_data(cache=False)
     if len(data) == 0 or len(data) % FRAME_SIZE != 0:
         return jsonify({"error": "Invalid batch size"}), 400
@@ -210,10 +217,11 @@ def receive_batch():
     failed = []
     for i in range(frame_count):
         frame = data[i * FRAME_SIZE:(i + 1) * FRAME_SIZE]
-        status_code, _ = process_frame(frame, update_preview_now=False)
+        status_code, _ = process_frame(frame)
         if status_code != 200:
             failed.append(int.from_bytes(frame[0:2], "little"))
 
+    # Perbarui pratinjau OpenCV paling sering setiap 0.5 detik agar tidak membebani CPU
     with transfer_lock:
         if transfer["active"] and not transfer["complete"]:
             now = time.monotonic()
@@ -227,6 +235,7 @@ def receive_batch():
 
 
 def gui_loop():
+    """Menampilkan jendela OpenCV yang memperbarui progres gambar secara langsung."""
     last_shown = 0
     win = "Live Receiver Preview"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
@@ -279,7 +288,7 @@ def gui_loop():
 
 
 if __name__ == "__main__":
-    print("HTTP RECEIVER (64B) STARTED -> http://0.0.0.0:5000/batch")
+    print("HTTP RECEIVER (244B) STARTED -> http://0.0.0.0:5000/batch")
     if HAS_CV2:
         print("[GUI] Jendela preview OpenCV aktif.")
         threading.Thread(

@@ -1,41 +1,74 @@
 import argparse
 import asyncio
+import http.client
 import json
 import time
-import urllib.error
-import urllib.request
+from urllib.parse import urlparse
 from bleak import BleakClient, BleakScanner
 
+# Nama perangkat dan identitas layanan Bluetooth ESP32 #2
 DEFAULT_DEVICES = ["ESP32_IMG_BRIDGE_A", "ESP32_IMG_BRIDGE_B"]
 SERVICE_UUID = "12345678-1234-5678-1234-56789abcdef0"
 TX_CHAR_UUID = "12345678-1234-5678-1234-56789abcdef1"
 RX_CHAR_UUID = "12345678-1234-5678-1234-56789abcdef2"
 
+# Pengaturan ukuran paket, pengumpulan gelombang HTTP, dan sinyal tanda terima BLE
 PKT_SIZE = 244
 BATCH_MAX = 32
-BATCH_WAIT_SEC = 0.04
+BATCH_WAIT_SEC = 0.35
 ACK_BLE = bytes([0x12, 0x00, 0x00, 0x00])
 
 
-def post_batch_sync(url: str, payload: bytes):
-    req = urllib.request.Request(
-        url, data=payload, method="POST",
-        headers={"Content-Type": "application/octet-stream"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="ignore")
-        try:
-            return e.code, json.loads(body)
-        except Exception:
-            return e.code, {}
+class HttpBatchPoster:
+    """Mengirim 1 gelombang paket ke Laptop 3 menggunakan koneksi HTTP Keep-Alive yang tetap terbuka."""
+
+    def __init__(self, url: str):
+        parsed = urlparse(url)
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.path = parsed.path or "/batch"
+        if parsed.query:
+            self.path += "?" + parsed.query
+        self.conn = None
+
+    def post(self, payload: bytes):
+        for attempt in range(2):
+            try:
+                if self.conn is None:
+                    self.conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+                self.conn.request(
+                    "POST",
+                    self.path,
+                    body=payload,
+                    headers={"Content-Type": "application/octet-stream", "Connection": "keep-alive"},
+                )
+                resp = self.conn.getresponse()
+                body = resp.read().decode("utf-8", errors="ignore")
+                try:
+                    data = json.loads(body) if body else {}
+                except Exception:
+                    data = {}
+                return resp.status, data
+            except Exception:
+                # Jika koneksi HTTP sempat putus, tutup lalu coba sambung ulang sekali lagi
+                self.close()
+                if attempt == 1:
+                    raise
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
 
 
 async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
+    """Menjalankan jembatan BLE -> HTTP untuk 1 board ESP32 #2 secara mandiri dan otomatis sambung ulang."""
     while True:
         try:
+            # Kunci pencarian agar kedua worker tidak memindai Bluetooth bersamaan
             async with scan_lock:
                 print(f"[{device_name}] Mencari...")
                 if ":" in device_name:
@@ -49,62 +82,78 @@ async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
 
             pkt_queue = asyncio.Queue()
             write_lock = asyncio.Lock()
+            poster = HttpBatchPoster(url)
 
-            async with BleakClient(device) as client:
-                if hasattr(client, "_acquire_mtu"):
-                    try:
-                        await client._acquire_mtu()
-                    except Exception:
-                        pass
-                print(f"[{device_name}] Terhubung (MTU={client.mtu_size}) -> HTTP {url}")
+            try:
+                async with BleakClient(device) as client:
+                    rx_char = client.services.get_characteristic(RX_CHAR_UUID)
+                    if rx_char is None:
+                        raise RuntimeError(f"Karakteristik RX {RX_CHAR_UUID} tidak ditemukan")
 
-                async def on_notify(_, data: bytearray):
-                    async with write_lock:
-                        await client.write_gatt_char(RX_CHAR_UUID, ACK_BLE, response=False)
-                    for i in range(0, len(data), PKT_SIZE):
-                        if i + PKT_SIZE <= len(data):
-                            await pkt_queue.put(bytes(data[i:i + PKT_SIZE]))
+                    # Tunggu sebentar jika sistem Linux (BlueZ) masih memperbarui ukuran MTU > 23
+                    for _ in range(20):
+                        if rx_char.max_write_without_response_size > 20:
+                            break
+                        await asyncio.sleep(0.05)
 
-                await client.start_notify(TX_CHAR_UUID, on_notify)
+                    max_nr = rx_char.max_write_without_response_size
+                    print(f"[{device_name}] Terhubung (MTU={max_nr + 3}, max_write={max_nr}) -> HTTP {url}")
 
-                batch = []
-                last_rx = time.monotonic()
-                while client.is_connected:
-                    try:
-                        pkt = await asyncio.wait_for(pkt_queue.get(), timeout=0.005)
-                        batch.append(pkt)
-                        last_rx = time.monotonic()
-                    except asyncio.TimeoutError:
-                        pass
-
-                    if not batch:
-                        continue
-
-                    if len(batch) >= BATCH_MAX or (time.monotonic() - last_rx >= BATCH_WAIT_SEC):
-                        payload = b"".join(batch)
-                        status, resp = await asyncio.to_thread(post_batch_sync, url, payload)
-                        failed = set(resp.get("failed", [])) if status != 200 else set()
-
-                        acks = bytearray()
-                        for p in batch:
-                            seq = int.from_bytes(p[0:2], "little")
-                            is_fail = (status != 200 and (not failed or seq in failed))
-                            acks.extend([0x03 if is_fail else 0x02, p[0], p[1], 0x02 if is_fail else 0x00])
-
-                        max_write = max(4, ((client.mtu_size - 3) // 4) * 4)
+                    async def on_notify(_, data: bytearray):
+                        # Segera balas ACK BLE (0x12) agar ESP32 #2 terus memancarkan gelombang
                         async with write_lock:
-                            for i in range(0, len(acks), max_write):
-                                await client.write_gatt_char(RX_CHAR_UUID, bytes(acks[i:i + max_write]), response=False)
-                                if i + max_write < len(acks):
-                                    await asyncio.sleep(0.005)
-                        batch.clear()
-                print(f"[{device_name}] BLE terputus, menyambung ulang...")
+                            await client.write_gatt_char(rx_char, ACK_BLE, response=False)
+                        for i in range(0, len(data), PKT_SIZE):
+                            if i + PKT_SIZE <= len(data):
+                                await pkt_queue.put(bytes(data[i:i + PKT_SIZE]))
+
+                    await client.start_notify(TX_CHAR_UUID, on_notify)
+
+                    batch = []
+                    last_rx = time.monotonic()
+                    while client.is_connected:
+                        try:
+                            pkt = await asyncio.wait_for(pkt_queue.get(), timeout=0.005)
+                            batch.append(pkt)
+                            last_rx = time.monotonic()
+                        except asyncio.TimeoutError:
+                            pass
+
+                        if not batch:
+                            continue
+
+                        # Paket pembuka (0xFFFF) langsung dikirim tanpa menunggu penuh 32 paket
+                        is_header_only = len(batch) == 1 and batch[0][0:2] == b"\xff\xff"
+                        if len(batch) >= BATCH_MAX or is_header_only or (time.monotonic() - last_rx >= BATCH_WAIT_SEC):
+                            status, resp = await asyncio.to_thread(poster.post, b"".join(batch))
+                            failed = set(resp.get("failed", [])) if status != 200 else set()
+
+                            # Susun deretan sinyal balasan 4 byte (0x02=lolos, 0x03=rusak) per paket
+                            acks = bytearray()
+                            for p in batch:
+                                seq = int.from_bytes(p[0:2], "little")
+                                is_fail = (status != 200 and (not failed or seq in failed))
+                                acks.extend([0x03 if is_fail else 0x02, p[0], p[1], 0x02 if is_fail else 0x00])
+
+                            # Kirim balik semua sinyal ACK sesuai batas kapasitas tulis per sekali kirim
+                            max_write = max(4, (rx_char.max_write_without_response_size // 4) * 4)
+                            async with write_lock:
+                                for i in range(0, len(acks), max_write):
+                                    await client.write_gatt_char(rx_char, bytes(acks[i:i + max_write]), response=False)
+                                    if i + max_write < len(acks):
+                                        await asyncio.sleep(0.005)
+
+                            batch.clear()
+                    print(f"[{device_name}] BLE terputus, menyambung ulang...")
+            finally:
+                poster.close()
         except Exception as e:
             print(f"[{device_name}] BLE error ({e}), menyambung ulang...")
             await asyncio.sleep(1)
 
 
 async def discover_targets() -> list:
+    """Memindai sekitar untuk menemukan perangkat ESP32 #2A dan ESP32 #2B."""
     while True:
         print("Mencari ESP32 #2 lewat nama atau Service UUID...")
         found = await BleakScanner.discover(timeout=5.0, return_adv=True)
