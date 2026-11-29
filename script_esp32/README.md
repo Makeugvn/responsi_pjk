@@ -49,7 +49,7 @@ Bertindak sebagai **I2C Slave (`0x42`)** sekaligus **BLE Server (`NimBLE-Arduino
     - `0x02`: membalas `[0x67, 0, 0, 0]` jika `deviceConnected && currentMtu >= 247` (atau `[0, 0, 0, 0]` jika belum) via `Wire.slaveWrite`.
   - `len == 244`: menghitung `crc8_maxim(pkt, 243)`. Jika cocok dengan `pkt[243]` dan `bleQueue` (kapasitas `64` paket) belum penuh, paket dimasukkan ke `bleQueue` dan membalas `ACK I2C` (`[0x10, seqL, seqH, 0x00]`); jika rusak/penuh membalas `NACK I2C` (`[0x11, seqL, seqH, 0x01]`).
 - **BLE Callbacks & `loop()`:**
-  - `onConnect`: menyimpan `currentMtu`, lalu meminta interval koneksi cepat `7.5–15 ms` (`updateConnParams(..., 6, 12, 0, 400)`).
+  - `onConnect`: menyimpan `currentMtu`, menandai `bleSessionReset = true`, lalu meminta interval koneksi cepat `7.5–12.5 ms` (`updateConnParams(..., 6, 10, 0, 400)`).
   - `onMTUChange`: memperbarui `currentMtu` sesuai negosiasi aktual.
-  - `loop()`: menghitung `maxPkts = min(2, (currentMtu - 3) / 244)`, mengambil paket dari `bleQueue`, mengirim lewat `pTxChar->notify()` (mengulang jika `notify()` mengembalikan `false`), lalu menunggu `ackBleReceived` (`0x12`) dengan batas waktu `500 ms`.
-  - `onWrite` (`RX_CHAR`): jika byte pertama `0x12`, menandai `ackBleReceived = true`; selain itu memisahkan setiap 4 byte (`0x02`/`0x03`) ke `ackQueue` (kapasitas `256` sinyal).
+  - `loop()`: menghitung `maxPkts = min(2, (currentMtu - 3) / 244)`, menunggu maks `BLE_COALESCE_MS = 10` ms bila baru ada 1 paket non-`0xFFFF` agar bergabung menjadi 2 paket (`488 byte`), mengirim lewat `pTxChar->notify()` (mengulang jika `notify()` mengembalikan `false`), dan memakai *sliding window* `BLE_ACK_WINDOW = 8` (hanya menahan kirim maks `500 ms` ketika `txSeq - ackFloor >= 8`).
+  - `onWrite` (`RX_CHAR`): jika byte pertama `0x12`, menambah penghitung `ackBleCount`; selain itu memisahkan setiap 4 byte (`0x02`/`0x03`) ke `ackQueue` (kapasitas `256` sinyal).

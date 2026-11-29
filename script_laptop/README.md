@@ -44,10 +44,10 @@ Menjembatani komunikasi nirkabel **BLE (`ESP32 #2`) ↔ Wi-Fi HTTP (`Laptop 3`)*
 - **`discover_targets()`:**
   - Jika `--devices` tidak diisi, program memindai perangkat BLE selama 5 detik dan mengambil semua perangkat yang cocok dengan nama `ESP32_IMG_BRIDGE_A`/`_B` **atau** memancarkan `SERVICE_UUID` (`12345678-1234-5678-1234-56789abcdef0`).
 - **`run_worker(device_name, url, scan_lock)`:**
-  - Berjalan dalam *loop* `while True` dengan *auto-reconnect* jika koneksi BLE sempat terputus.
-  - **`on_notify`:** Begitu menerima pancaran BLE (maks 2 paket = 488 byte pada MTU 517, atau 1 paket = 244 byte pada MTU 247), langsung membalas `ACK BLE` (`[0x12, 0x00, 0x00, 0x00]`) dengan `asyncio.Lock` (`write_lock`) *sebelum* memproses HTTP, lalu memasukkan potongan `244 byte` ke `pkt_queue`.
-  - **Pengumpulan Batch & `post_batch_sync`:** Mengumpulkan paket hingga `BATCH_MAX = 32` atau jeda `BATCH_WAIT_SEC = 0.04` (`40 ms`), lalu mengirimkannya dalam `1× HTTP POST /batch` (`application/octet-stream`) ke `receiver.py`.
-  - **Pembuatan Sinyal ACK/NACK:** Membaca status HTTP (`200` atau `400` dengan `failed: [...]`), menyusun deretan sinyal 4 byte (`0x02` atau `0x03`) per paket, dan mengirimkannya balik ke `RX_CHAR_UUID` (`max_write` disesuaikan MTU, berjeda `5 ms` antar potongan jika dipecah).
+  - Berjalan dalam *loop* `while True` dengan *auto-reconnect* jika koneksi BLE sempat terputus; saat terhubung, mengambil objek karakteristik `rx_char` (`RX_CHAR_UUID`) dan menunggu maks `1` detik bila `rx_char.max_write_without_response_size` masih `<= 20`.
+  - **`on_notify`:** Begitu menerima pancaran BLE (maks 2 paket = 488 byte pada MTU 517, atau 1 paket = 244 byte pada MTU 247), langsung membalas `ACK BLE` (`[0x12, 0x00, 0x00, 0x00]`) ke `rx_char` dengan `asyncio.Lock` (`write_lock`) *sebelum* memproses HTTP, lalu memasukkan potongan `244 byte` ke `pkt_queue`.
+  - **Pengumpulan Batch & `HttpBatchPoster`:** Langsung mengirim paket pembuka (`0xFFFF`) tanpa menunggu, atau mengumpulkan paket hingga `BATCH_MAX = 32` / jeda `BATCH_WAIT_SEC = 0.35` (`350 ms`), lalu mengirimkannya dalam `1× HTTP POST /batch` (`application/octet-stream`) ke `receiver.py` lewat koneksi TCP **Keep-Alive** (`1×` *auto-reconnect* jika putus).
+  - **Pembuatan Sinyal ACK/NACK:** Membaca status HTTP (`200` atau `400` dengan `failed: [...]`), menyusun deretan sinyal 4 byte (`0x02` atau `0x03`) per paket, dan mengirimkannya balik ke `rx_char` (`max_write` disesuaikan dari `rx_char.max_write_without_response_size` kelipatan 4, berjeda `5 ms` antar potongan jika dipecah).
 
 ### Cara Menjalankan
 - **1 Laptop (testing lokal):** `.venv/bin/python script_laptop/laptop2_ble_http.py`
