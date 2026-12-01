@@ -64,6 +64,40 @@ class HttpBatchPoster:
             self.conn = None
 
 
+async def query_bluez_mtu(client: BleakClient, rx_char) -> int:
+    """Membaca properti MTU langsung dari BlueZ D-Bus (read-only) jika cache bleak masih 23."""
+    mtu = rx_char.max_write_without_response_size + 3
+    if mtu > 23:
+        return mtu
+    bus = getattr(getattr(client, "_backend", None), "_bus", None)
+    obj = getattr(rx_char, "obj", None)
+    if bus is None or not isinstance(obj, tuple) or not obj:
+        return mtu
+    try:
+        from dbus_fast.constants import MessageType
+        from dbus_fast.message import Message
+
+        reply = await bus.call(
+            Message(
+                destination="org.bluez",
+                path=obj[0],
+                interface="org.freedesktop.DBus.Properties",
+                member="Get",
+                signature="ss",
+                body=["org.bluez.GattCharacteristic1", "MTU"],
+            )
+        )
+        if reply and reply.message_type == MessageType.METHOD_RETURN and reply.body:
+            val = reply.body[0].value
+            if isinstance(val, int) and val > 23:
+                if len(obj) > 1 and isinstance(obj[1], dict):
+                    obj[1]["MTU"] = val
+                return val
+    except Exception:
+        pass
+    return mtu
+
+
 async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
     """Menjalankan jembatan BLE -> HTTP untuk 1 board ESP32 #2 secara mandiri dan otomatis sambung ulang."""
     while True:
@@ -90,11 +124,11 @@ async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
                     if rx_char is None:
                         raise RuntimeError(f"Karakteristik RX {RX_CHAR_UUID} tidak ditemukan")
 
-                    # Tunggu sebentar jika sistem Linux (BlueZ) masih memperbarui ukuran MTU > 23
-                    for _ in range(20):
-                        if rx_char.max_write_without_response_size > 20:
+                    # Baca MTU langsung dari BlueZ D-Bus bila cache bleak masih 23 saat reconnect
+                    for _ in range(10):
+                        if await query_bluez_mtu(client, rx_char) > 23:
                             break
-                        await asyncio.sleep(0.05)
+                        await asyncio.sleep(0.1)
 
                     max_nr = rx_char.max_write_without_response_size
                     print(f"[{device_name}] Terhubung (MTU={max_nr + 3}, max_write={max_nr}) -> HTTP {url}")
@@ -135,13 +169,13 @@ async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
                                 is_fail = (status != 200 and (not failed or seq in failed))
                                 acks.extend([0x03 if is_fail else 0x02, p[0], p[1], 0x02 if is_fail else 0x00])
 
-                            # Kirim balik semua sinyal ACK sesuai batas kapasitas tulis per sekali kirim
-                            max_write = max(4, (rx_char.max_write_without_response_size // 4) * 4)
+                            # Pecah ACK maks 28 byte (7 sinyal) berjeda 15 ms agar pas FIFO I2C 32B & tidak tertahan URB USB 64B
+                            max_write = min(28, max(4, (rx_char.max_write_without_response_size // 4) * 4))
                             async with write_lock:
                                 for i in range(0, len(acks), max_write):
                                     await client.write_gatt_char(rx_char, bytes(acks[i:i + max_write]), response=False)
                                     if i + max_write < len(acks):
-                                        await asyncio.sleep(0.005)
+                                        await asyncio.sleep(0.015)
 
                             batch.clear()
                     print(f"[{device_name}] BLE terputus, menyambung ulang...")
