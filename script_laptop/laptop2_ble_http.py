@@ -169,7 +169,7 @@ async def run_worker(device_name: str, url: str, scan_lock: asyncio.Lock):
                                 is_fail = (status != 200 and (not failed or seq in failed))
                                 acks.extend([0x03 if is_fail else 0x02, p[0], p[1], 0x02 if is_fail else 0x00])
 
-                            # Pecah ACK maks 28 byte (7 sinyal) berjeda 15 ms agar pas FIFO I2C 32B & tidak tertahan URB USB 64B
+                            # Pecah ACK maks 28 byte (7 sinyal) berjeda 15 ms agar stabil di antrean BLE & FIFO I2C 32B
                             max_write = min(28, max(4, (rx_char.max_write_without_response_size // 4) * 4))
                             async with write_lock:
                                 for i in range(0, len(acks), max_write):
